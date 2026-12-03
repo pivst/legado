@@ -1029,6 +1029,21 @@ class ReadAloudMenuUiTest {
                 assertEquals("One synthesis per merged block, streaming preference=$streaming",
                     listOf(expected.first().text.substring(start)) + expected.drop(1).map { it.text },
                     synchronized(requests) { requests.toList() })
+                // Reuse the same service when switching to upstream paragraph playback.
+                // Stale smart chunks must not replace the new paragraph queue on play().
+                scenario!!.onActivity { activity ->
+                    ReadAloud.playParagraph(activity, position = 0, play = false)
+                }
+                await("switch to paragraph session") {
+                    readAloudService(HttpReadAloudService::class.java)?.paragraphMode == true
+                }
+                scenario!!.onActivity {
+                    val service = checkNotNull(readAloudService(HttpReadAloudService::class.java))
+                    assertTrue(service.mergedReadAloudChunks.isEmpty())
+                    assertEquals(0, service.readAloudTargetLength)
+                    assertEquals(service.paragraphSpeechItems.map { it.text }, service.contentList)
+                    assertTrue(service.paragraphSpeechItems.isNotEmpty())
+                }
                 context.stopService(Intent(context, HttpReadAloudService::class.java))
                 await("merged HTTP service stops") {
                     readAloudService(HttpReadAloudService::class.java) == null && !BaseReadAloudService.isRun

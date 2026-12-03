@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="read_aloud_merge_text">Merge paragraphs</string>
-    <string name="read_aloud_merge_text_summary">Online voices: combine paragraphs across pages. Cache each chunk before playing; overrides page and streaming modes.</string>
+    <string name="read_aloud_merge_text_summary">Online voices: combine paragraphs across pages. Cache each chunk before playing; overrides page and streaming modes. Available in paged reading; paragraph reading uses its own paragraph queue.</string>
     <string name="read_aloud_target_length">Target length</string>
     <string name="read_aloud_target_length_summary">Smart chapters: whole short chapters, about 1200 characters per long-chapter chunk. Short cold start; prefetch while playing.</string>
     <string-array name="read_aloud_target_entries">

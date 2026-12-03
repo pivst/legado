@@ -3,6 +3,10 @@ package io.legado.app.constant
 @Suppress("ConstPropertyName")
 object PreferKey {
 
+    const val paragraphReadMode = "paragraphReadMode"
+    const val paragraphReadControls = "paragraphReadControls"
+    const val paragraphReadProgress = "paragraphReadProgress"
+
     const val myMoreItems = "myMoreItems"
     const val language = "language"
     const val fontScale = "fontScale"
@@ -216,6 +220,8 @@ object PreferKey {
     const val noAnimScrollPage = "noAnimScrollPage"
     const val webDavDeviceName = "webDavDeviceName"
     const val webDavBookAutoRestore = "webDavBookAutoRestore"
+    const val webDavBackupKeepCount = "webDavBackupKeepCount"
+    const val webDavBookAutoUpload = "webDavBookAutoUpload"
     const val webServiceWakeLock = "webServiceWakeLock"
     const val audioPlayWakeLock = "audioPlayWakeLock"
     const val readAloudWakeLock = "readAloudWakeLock"

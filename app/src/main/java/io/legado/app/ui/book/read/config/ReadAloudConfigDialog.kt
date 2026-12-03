@@ -104,7 +104,7 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
                 PreferKey.readAloudByPage, PreferKey.streamReadAloudAudio,
                 PreferKey.readAloudMergeText, PreferKey.readAloudTargetLength -> {
                     upReadAloudChunkPreferences()
-                    if (BaseReadAloudService.isRun) {
+                    if (BaseReadAloudService.isRun && !AppConfig.paragraphReadMode) {
                         postEvent(EventBus.MEDIA_BUTTON, false)
                     }
                 }
@@ -118,7 +118,12 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
         }
 
         private fun upReadAloudChunkPreferences() {
-            val mergeActive = AppConfig.readAloudMergeText && ReadAloud.httpTTS != null
+            val mergeActive = AppConfig.readAloudMergeText && ReadAloud.httpTTS != null &&
+                !AppConfig.paragraphReadMode
+            findPreference<SwitchPreference>(PreferKey.readAloudMergeText)?.isEnabled =
+                !AppConfig.paragraphReadMode
+            findPreference<ListPreference>(PreferKey.readAloudTargetLength)?.isEnabled =
+                !AppConfig.paragraphReadMode
             findPreference<SwitchPreference>(PreferKey.readAloudByPage)?.isEnabled = !mergeActive
             findPreference<SwitchPreference>(PreferKey.streamReadAloudAudio)?.isEnabled = !mergeActive
         }
