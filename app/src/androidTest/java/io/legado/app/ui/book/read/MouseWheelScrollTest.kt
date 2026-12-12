@@ -30,6 +30,7 @@ import io.legado.app.ui.book.read.config.ClickActionConfigDialog
 import io.legado.app.ui.book.read.config.MoreConfigDialog
 import io.legado.app.ui.book.read.page.ContentTextView
 import io.legado.app.ui.book.read.page.ReadView
+import io.legado.app.ui.book.read.page.delegate.ScrollPageDelegate
 import io.legado.app.utils.defaultSharedPreferences
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -85,6 +86,26 @@ class MouseWheelScrollTest {
             }
         }
         assertTrue(editor.commit())
+    }
+
+    @Test
+    fun scrollPageTurnsAdvanceAndReturnAcrossLayoutPages() {
+        launchReader(PageAnim.scrollPageAnim)
+        scenario!!.onActivity {
+            val reader = it.readerView
+            val delegate = reader.pageDelegate as ScrollPageDelegate
+            delegate.noAnim = true
+            fun position() = checkNotNull(reader.getReadAloudPos()).second.chapterPosition
+            val first = position()
+            delegate.nextPageByAnim(reader.defaultAnimationSpeed)
+            val second = position()
+            assertTrue(second > first)
+            delegate.nextPageByAnim(reader.defaultAnimationSpeed)
+            val third = position()
+            assertTrue(third > second)
+            delegate.prevPageByAnim(reader.defaultAnimationSpeed)
+            assertTrue(position() in first until third)
+        }
     }
 
     @Test

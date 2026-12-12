@@ -10,6 +10,8 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.InsetDrawable
 import android.os.SystemClock
 import android.view.View
+import android.widget.TextView
+import androidx.core.widget.doAfterTextChanged
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -47,8 +49,8 @@ class ParagraphReadBackgroundUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val preferences = context.defaultSharedPreferences
-    private val savedPreferences = listOf(PreferKey.paragraphReadMode, PreferKey.themeMode,
-        PreferKey.readStyleSelect, PreferKey.shareLayout).associateWith { preferences.all[it] }
+    private val savedPreferences = listOf(PreferKey.paragraphReadMode, PreferKey.paragraphReadProgress,
+        PreferKey.themeMode, PreferKey.readStyleSelect, PreferKey.shareLayout).associateWith { preferences.all[it] }
     private val savedEInkMode = AppConfig.isEInkMode
     private val savedHelp = LocalConfig.all["readMenuHelpVersion"] as? Int
     private val savedReadHelp = LocalConfig.all["readHelpVersion"] as? Int
@@ -208,6 +210,46 @@ class ParagraphReadBackgroundUiTest {
             assertEquals(2, ReadBookConfig.durConfig.curBgType())
             assertEquals(0, ReadBookConfig.bgAlpha)
             assertEquals(PageAnim.noAnim, ReadBook.book?.getPageAnim())
+        }
+    }
+
+    @Test fun progressSkipsRepeatedWritesAndCatchesUpAfterHiddenScrolling() {
+        var writes = 0
+        var initial = ""
+        await("first paragraph laid out") { paragraph(it).topItem != null }
+        onActivity {
+            val reader = paragraph(it)
+            val progress = reader.getChildAt(2) as TextView
+            val chapter = requireNotNull(ReadBook.curTextChapter)
+            preferences.edit().putBoolean(PreferKey.paragraphReadProgress, true).commit()
+            reader.updateControls()
+            initial = progress.text.toString()
+            val position = requireNotNull(reader.topItem).progressPosition
+            assertEquals(chapter.getPageByReadPos(position)?.readProgress, initial)
+            progress.doAfterTextChanged { writes++ }
+            repeat(5) { reader.updateControls() }
+            assertEquals(0, writes)
+
+            preferences.edit().putBoolean(PreferKey.paragraphReadProgress, false).commit()
+            reader.updateControls()
+            assertEquals(View.GONE, progress.visibility)
+            reader.scrollToPosition(chapter.paragraphItems.last().chapterPosition)
+        }
+        await("another page while progress is hidden") {
+            val position = paragraph(it).topItem?.progressPosition ?: return@await false
+            val page = ReadBook.curTextChapter?.getPageByReadPos(position) ?: return@await false
+            page.readProgress != initial
+        }
+        onActivity {
+            val reader = paragraph(it)
+            val progress = reader.getChildAt(2) as TextView
+            assertEquals(0, writes)
+            preferences.edit().putBoolean(PreferKey.paragraphReadProgress, true).commit()
+            reader.updateControls()
+            assertEquals(View.VISIBLE, progress.visibility)
+            val position = requireNotNull(reader.topItem).progressPosition
+            assertEquals(ReadBook.curTextChapter?.getPageByReadPos(position)?.readProgress, progress.text.toString())
+            assertEquals(1, writes)
         }
     }
 

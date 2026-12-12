@@ -1,7 +1,5 @@
 package io.legado.app.ui.book.read.paragraph
 
-import io.legado.app.ui.book.read.page.entities.TextChapter
-
 /** Maps the existing chapter/TTS coordinate to complete accessibility items. */
 object ParagraphPosition {
 
@@ -45,10 +43,5 @@ object ParagraphPosition {
             }
         }
         return precedingIndex
-    }
-
-    /** Keeps the original page-based percentage, including its rounding behavior. */
-    fun readProgress(textChapter: TextChapter, item: ParagraphItem): String {
-        return textChapter.getPageByReadPos(item.progressPosition)?.readProgress ?: "0.0%"
     }
 }

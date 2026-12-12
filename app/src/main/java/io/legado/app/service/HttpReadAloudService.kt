@@ -198,34 +198,36 @@ class HttpReadAloudService : BaseReadAloudService(),
     private var playIndexJob: Job? = null
     private var downloadErrorNo: Int = 0
     private var playErrorNo = 0
+    // Main thread only. Buffered audio before this item is still playable.
+    private var failedAudioIndex: Int? = null
     private val downloadTaskActiveLock = Mutex()
     private val playbackSessionId = AtomicLong()
     private val activeDownloader = AtomicReference<Downloader?>()
     private val prefetchDownloader = AtomicReference<Downloader?>()
-    private val paragraphPrefetchState = ParagraphPrefetchState<ParagraphAudioRequest>()
-    private var pendingParagraphPrefetch: ParagraphAudioRequest? = null
-    private var paragraphPrefetchJob: Job? = null
+    private val prefetchState = ParagraphPrefetchState<AudioRequest>()
+    private var pendingPrefetch: AudioRequest? = null
+    private var prefetchJob: Job? = null
     private var paragraphLookaheadJob: Job? = null
 
-    private data class ParagraphAudioRequest(
+    private data class AudioRequest(
         val chapter: TextChapter,
         val httpTts: HttpTTS,
         val rate: Int,
         val sessionId: Long,
-        val paragraphSession: Long,
+        val paragraphSession: Long?,
         val stream: Boolean,
-        val variable: String,
-        val loginHeader: String,
+        val mergeTarget: Int = 0,
+        val byPage: Boolean = false,
     )
 
     override fun onCreate() {
         super.onCreate()
         exoPlayer.addListener(this)
         observeEvent<TextChapter>(EventBus.TEXT_CHAPTER_READY) { chapter ->
-            pendingParagraphPrefetch?.let { tryStartParagraphPrefetch(it, chapter) }
+            pendingPrefetch?.let { tryStartPrefetch(it, chapter) }
         }
         observeEvent<Boolean>(EventBus.READ_ALOUD_FOLLOW) { following ->
-            if (!following) pendingParagraphPrefetch?.let(::loadParagraphLookahead)
+            if (!following && paragraphMode) pendingPrefetch?.let(::loadParagraphLookahead)
         }
         observeSharedPreferences { _, key ->
             if (key == PreferKey.streamReadAloudAudio && paragraphMode) {
@@ -252,9 +254,13 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     override fun play() {
         if (paragraphMode && paragraphWaitingForChapter) return
-        pageChanged = false
         playStop()
-        if (!requestFocus()) return
+        // A denied request leaves an empty queue. A later resume must prepare it again.
+        if (!requestFocus()) {
+            pageChanged = true
+            return
+        }
+        pageChanged = false
         if (contentList.isEmpty()) {
             AppLog.putDebug("朗读列表为空")
             ReadBook.readAloud()
@@ -276,7 +282,7 @@ class HttpReadAloudService : BaseReadAloudService(),
         val chunk = mergedReadAloudChunks.getOrNull(nowSpeak) ?: return
         val remaining = chunk.text.substring(paragraphStartPos)
         if (remaining.length <= 500 || hasSpeakFile(md5SpeakFileName(remaining))) return
-        val first = splitReadAloudText(remaining, 400).first().text.length
+        val first = splitReadAloudText(remaining, 400, limit = 1).first().text.length
         val cut = paragraphStartPos + first
         val chunks = mergedReadAloudChunks.toMutableList()
         chunks[nowSpeak] = ReadAloudTextChunk(chunk.text.substring(0, cut), chunk.start)
@@ -322,51 +328,53 @@ class HttpReadAloudService : BaseReadAloudService(),
         paragraphStartPos = 0
         if (nowSpeak < contentList.lastIndex) {
             nowSpeak++
+            pauseAtFailedAudio()
         } else {
             nextChapter(auto = true)
         }
     }
 
-    private fun isParagraphRequestActive(request: ParagraphAudioRequest): Boolean =
-        isSessionActive(request.sessionId) && isRun && paragraphMode &&
-                !paragraphWaitingForChapter && paragraphSession == request.paragraphSession &&
+    private fun pauseAtFailedAudio() {
+        if (failedAudioIndex != nowSpeak) return
+        // The queue is empty. Resume must rebuild it, starting at the missing text.
+        pageChanged = true
+        if (!pause) pauseReadAloud()
+        AppLog.put("朗读下载失败，点击继续可重试当前内容", toast = true)
+    }
+
+    private fun isAudioRequestActive(request: AudioRequest): Boolean =
+        isSessionActive(request.sessionId) && isRun &&
+                paragraphMode == (request.paragraphSession != null) &&
+                (!paragraphMode || (!paragraphWaitingForChapter && paragraphSession == request.paragraphSession)) &&
                 ReadBook.book?.bookUrl == request.chapter.chapter.bookUrl &&
                 textChapter?.chapter?.url == request.chapter.chapter.url &&
                 textChapter?.chapter?.index == request.chapter.chapter.index &&
-                speechRate == request.rate && AppConfig.streamReadAloudAudio == request.stream &&
+                speechRate == request.rate && useStreamingPlayback == request.stream &&
                 ReadAloud.httpTTS?.let { it.id == request.httpTts.id && it.equal(request.httpTts) } == true
 
-    private fun checkParagraphRequest(request: ParagraphAudioRequest) {
-        if (!isParagraphRequestActive(request)) {
-            throw CancellationException("Paragraph audio request is no longer current")
+    private fun checkAudioRequest(request: AudioRequest) {
+        if (!isAudioRequestActive(request)) {
+            throw CancellationException("Audio request is no longer current")
         }
     }
-
-    private fun paragraphCacheName(
-        content: String,
-        chapter: TextChapter,
-        request: ParagraphAudioRequest,
-    ): String = buildHttpTtsCacheFileName(
-        chapter.title, request.httpTts.url, request.rate,
-        request.variable, request.loginHeader, content,
-    )
 
     private fun downloadAndPlayParagraphAudios(stream: Boolean) {
         val chapter = textChapter ?: return
         val httpTts = ReadAloud.httpTTS?.copy() ?: return
-        val request = ParagraphAudioRequest(
+        val request = AudioRequest(
             chapter, httpTts, speechRate, startPlaybackSession(), paragraphSession, stream,
-            httpTts.getVariable(), httpTts.getLoginHeader().orEmpty(),
         )
         val speechItems = paragraphSpeechItems
         val firstIndex = nowSpeak
         downloadTask = execute {
             downloadTaskActiveLock.withLock {
-                checkParagraphRequest(request)
+                checkAudioRequest(request)
+                val variable = httpTts.getVariable()
+                val loginHeader = httpTts.getLoginHeader().orEmpty()
                 val downloaderChannel = Channel<Downloader>()
                 val worker = if (stream) launch {
                     for (downloader in downloaderChannel) {
-                        checkParagraphRequest(request)
+                        checkAudioRequest(request)
                         activeDownloader.set(downloader)
                         try {
                             downloadCancellable({ downloader.download(null) }, downloader::cancel)
@@ -378,15 +386,17 @@ class HttpReadAloudService : BaseReadAloudService(),
                 try {
                     for (index in firstIndex until speechItems.size) {
                         ensureActive()
-                        checkParagraphRequest(request)
+                        checkAudioRequest(request)
                         val speech = speechItems[index]
-                        val fileName = paragraphCacheName(speech.text, chapter, request)
+                        val fileName = buildHttpTtsCacheFileName(
+                            chapter.title, httpTts.url, request.rate, variable, loginHeader, speech.text,
+                        )
                         val duration = normalizeHttpTtsPauseDuration(httpTts.pauseDuration)
                         val insertPause = shouldInsertParagraphPause(
                             speech.item.id, speechItems.getOrNull(index + 1)?.item?.id, duration,
                         )
                         if (stream) {
-                            val factory = createParagraphDataSourceFactory(request, speech.text)
+                            val factory = createSessionDataSourceFactory(request, speech.text)
                             downloaderChannel.send(createDownloader(factory, fileName))
                             val source = createMediaSource(factory, fileName, index, request.sessionId)
                             val silence = if (insertPause) {
@@ -398,7 +408,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                                 val input = getSpeakStream(
                                     httpTts, speech.text, request.sessionId, requestRate = request.rate,
                                 ) ?: throw NoStackTraceException("TTS returned no audio")
-                                writeParagraphAudio(fileName, input, request)
+                                writeAudio(fileName, input, request)
                             }
                             val item = createQueueMediaItem(
                                 Uri.fromFile(getSpeakFileAsMd5(fileName)), index, request.sessionId,
@@ -411,40 +421,40 @@ class HttpReadAloudService : BaseReadAloudService(),
                             enqueueMediaItems(request.sessionId, listOfNotNull(item, silence))
                         }
                     }
-                    withContext(Main) { armParagraphPrefetch(request) }
+                    withContext(Main) { armNextChapterPrefetch(request) }
                 } finally {
                     downloaderChannel.close()
                 }
                 worker?.join()
             }
         }.onError {
-            if (it !is CancellationException && isParagraphRequestActive(request)) {
+            if (it !is CancellationException && isAudioRequestActive(request)) {
                 AppLog.put("段落朗读下载出错\n${it.localizedMessage}", it, true)
                 lifecycleScope.launch(Main) {
-                    if (isParagraphRequestActive(request)) pauseReadAloud()
+                    if (isAudioRequestActive(request)) pauseReadAloud()
                 }
             }
         }
     }
 
-    private suspend fun writeParagraphAudio(
+    private suspend fun writeAudio(
         name: String,
         input: InputStream,
-        request: ParagraphAudioRequest,
+        request: AudioRequest,
     ) {
         val context = currentCoroutineContext()
         input.use { stream ->
             downloadCancellable(download = {
                 HttpTtsFileCache.write(getSpeakFileAsMd5(name), stream) {
                     context.ensureActive()
-                    checkParagraphRequest(request)
+                    checkAudioRequest(request)
                 }
             }, cancel = stream::close)
         }
     }
 
-    private fun createParagraphDataSourceFactory(
-        request: ParagraphAudioRequest,
+    private fun createSessionDataSourceFactory(
+        request: AudioRequest,
         text: String,
         prefetch: Boolean = false,
     ): CacheDataSource.Factory = CacheDataSource.Factory()
@@ -453,7 +463,7 @@ class HttpReadAloudService : BaseReadAloudService(),
         .setUpstreamDataSourceFactory(DataSource.Factory {
             InputStreamDataSource {
                 runBlocking {
-                    checkParagraphRequest(request)
+                    checkAudioRequest(request)
                     getSpeakStream(
                         request.httpTts, text, request.sessionId, prefetch, request.rate,
                     ) ?: throw NoStackTraceException("TTS returned no audio")
@@ -461,35 +471,42 @@ class HttpReadAloudService : BaseReadAloudService(),
             }
         })
 
+    private suspend fun armPagedPrefetch(httpTts: HttpTTS, sessionId: Long, stream: Boolean) {
+        withContext(Main) {
+            ensureSessionActive(sessionId)
+            val chapter = textChapter ?: return@withContext
+            armNextChapterPrefetch(AudioRequest(
+                chapter, httpTts.copy(), speechRate, sessionId, null, stream,
+                readAloudTargetLength, readAloudByPage,
+            ))
+        }
+    }
+
     /** Called on Main after the current chapter queue has been prepared. */
-    private fun armParagraphPrefetch(request: ParagraphAudioRequest) {
-        if (!isParagraphRequestActive(request)) return
+    private fun armNextChapterPrefetch(request: AudioRequest) {
+        if (!isAudioRequestActive(request)) return
         if (request.chapter.chapter.index + 1 >= ReadBook.simulatedChapterSize) return
-        pendingParagraphPrefetch = request
-        paragraphPrefetchState.arm(request)
+        pendingPrefetch = request
+        prefetchState.arm(request)
         val target = listOfNotNull(
             ReadBook.prevTextChapter, ReadBook.curTextChapter, ReadBook.nextTextChapter,
-        ).firstOrNull { isParagraphPrefetchTarget(request, it) }
+        ).firstOrNull { isNextSpeechChapter(request.chapter.chapter, it.chapter) }
         if (target?.isCompleted == true) {
-            tryStartParagraphPrefetch(request, target)
-        } else if (target == null || !ReadAloud.followReadAloudPosition) {
+            tryStartPrefetch(request, target)
+        } else if (paragraphMode && (target == null || !ReadAloud.followReadAloudPosition)) {
             loadParagraphLookahead(request)
         }
         // A shared chapter still being laid out will notify TEXT_CHAPTER_READY once.
     }
 
-    private fun isParagraphPrefetchTarget(request: ParagraphAudioRequest, chapter: TextChapter): Boolean =
-        chapter.chapter.bookUrl == request.chapter.chapter.bookUrl &&
-                chapter.chapter.index == request.chapter.chapter.index + 1
-
-    private fun loadParagraphLookahead(request: ParagraphAudioRequest) {
-        if (!isParagraphRequestActive(request) || !paragraphPrefetchState.claimLoad(request)) return
+    private fun loadParagraphLookahead(request: AudioRequest) {
+        if (!isAudioRequestActive(request) || !prefetchState.claimLoad(request)) return
         val book = ReadBook.book?.takeIf { it.bookUrl == request.chapter.chapter.bookUrl } ?: return
         paragraphLookaheadJob = lifecycleScope.launch(IO) {
             try {
                 val target = loadParagraphSpeechChapter(book, request.chapter.chapter.index + 1)
                 withContext(Main) {
-                    if (target != null) tryStartParagraphPrefetch(request, target)
+                    if (target != null) tryStartPrefetch(request, target)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -499,54 +516,60 @@ class HttpReadAloudService : BaseReadAloudService(),
         }
     }
 
-    private fun tryStartParagraphPrefetch(request: ParagraphAudioRequest, target: TextChapter) {
-        if (!isParagraphRequestActive(request) || !target.isCompleted || !target.hasBodyContent ||
-            !isParagraphPrefetchTarget(request, target) || !paragraphPrefetchState.claimAttempt(request)
+    private fun tryStartPrefetch(request: AudioRequest, target: TextChapter) {
+        if (!isAudioRequestActive(request) || !target.isCompleted || !target.hasBodyContent ||
+            !isNextSpeechChapter(request.chapter.chapter, target.chapter) || !prefetchState.claimAttempt(request)
         ) return
-        paragraphPrefetchJob = lifecycleScope.launch(IO) {
-            val items = ParagraphSpeechQueue.buildPrefetch(
-                target.paragraphItems, paragraphSpeechLimit, NEXT_CHAPTER_TTS_PREFETCH_ITEM_LIMIT,
-            )
-            for (speech in items) {
-                ensureActive()
-                checkParagraphRequest(request)
-                try {
-                    val name = paragraphCacheName(speech.text, target, request)
+        pendingPrefetch = null
+        prefetchJob = lifecycleScope.launch(IO) {
+            try {
+                val texts = if (request.paragraphSession != null) {
+                    ParagraphSpeechQueue.buildPrefetch(target.paragraphItems, paragraphSpeechLimit)
+                        .map { it.text }
+                } else {
+                    pagedPrefetchTexts(target, request.mergeTarget, request.byPage)
+                }
+                for (text in texts) {
+                    ensureActive()
+                    checkAudioRequest(request)
+                    if (text.matches(AppPattern.notReadAloudRegex)) continue
+                    // Login headers and source variables can change while awaiting layout.
+                    val name = md5SpeakFileName(text, target, request.httpTts, request.rate)
                     if (request.stream) {
                         val downloader = createDownloader(
-                            createParagraphDataSourceFactory(request, speech.text, prefetch = true), name,
+                            createSessionDataSourceFactory(request, text, prefetch = true), name,
                         )
                         prefetchDownloader.set(downloader)
                         try {
-                            checkParagraphRequest(request)
+                            checkAudioRequest(request)
                             downloadCancellable({ downloader.download(null) }, downloader::cancel)
                         } finally {
                             prefetchDownloader.compareAndSet(downloader, null)
                         }
                     } else if (!hasSpeakFile(name)) {
                         val input = getSpeakStream(
-                            request.httpTts, speech.text, request.sessionId,
+                            request.httpTts, text, request.sessionId,
                             prefetch = true, requestRate = request.rate,
                         ) ?: continue
-                        writeParagraphAudio(name, input, request)
+                        writeAudio(name, input, request)
                     }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    // Speculative failure never changes playback errors or inserts silence.
-                    AppLog.put("下一章段落语音预取失败\n${error.localizedMessage}", error)
                 }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // Stop speculative work without retrying, pausing or changing playback errors.
+                AppLog.put("下一章语音预取失败\n${error.localizedMessage}", error)
             }
         }
     }
 
-    private fun cancelParagraphPrefetch() {
-        pendingParagraphPrefetch = null
-        paragraphPrefetchState.clear()
+    private fun cancelPrefetch() {
+        pendingPrefetch = null
+        prefetchState.clear()
         paragraphLookaheadJob?.cancel()
         paragraphLookaheadJob = null
-        paragraphPrefetchJob?.cancel()
-        paragraphPrefetchJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
         prefetchDownloader.getAndSet(null)?.cancel()
     }
 
@@ -573,16 +596,18 @@ class HttpReadAloudService : BaseReadAloudService(),
                         AppLog.put("阅读段落内容为空，使用无声音频代替。\n朗读文本：$text")
                         createSilentSound(fileName)
                     } else if (!hasSpeakFile(fileName)) {
-                        runCatching {
-                            val inputStream = getSpeakStream(httpTts, speakText, sessionId)
-                            if (inputStream != null) {
-                                createSpeakFile(fileName, inputStream)
-                            } else {
-                                createSilentSound(fileName)
-                            }
-                        }.onFailure {
-                            if (it !is CancellationException && isSessionActive(sessionId) && index <= nowSpeak) {
-                                pauseReadAloud()
+                        try {
+                            val input = getSpeakStream(httpTts, speakText, sessionId)
+                                ?: throw NoStackTraceException("TTS returned no audio")
+                            createSpeakFile(fileName, input)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            withContext(Main) {
+                                ensureSessionActive(sessionId)
+                                AppLog.put("朗读下载出错\n${error.localizedMessage}", error)
+                                failedAudioIndex = index
+                                pauseAtFailedAudio()
                             }
                             return@execute
                         }
@@ -607,50 +632,11 @@ class HttpReadAloudService : BaseReadAloudService(),
                     enqueueMediaItems(sessionId, listOfNotNull(mediaItem, pauseItem))
                 }
                 ensureSessionActive(sessionId)
-                preDownloadAudios(httpTts, sessionId)
+                armPagedPrefetch(httpTts, sessionId, stream = false)
             }
         }.onError {
-            AppLog.put("朗读下载出错\n${it.localizedMessage}", it, true)
-        }
-    }
-
-    private fun preDownloadContents(chapter: TextChapter): List<String> {
-        if (readAloudTargetLength > 0) {
-            // Partial layout would produce different boundaries and unusable cache entries.
-            if (!chapter.isCompleted) return emptyList()
-            return buildMergedReadAloudChunks(chapter, readAloudTargetLength).take(2).map { it.text }
-        }
-        return chapter.getNeedReadAloud(0, readAloudByPage, 0, 1)
-            .splitToSequence("\n").filter { it.isNotEmpty() }.take(NEXT_CHAPTER_TTS_PREFETCH_ITEM_LIMIT).toList()
-    }
-
-    private suspend fun preDownloadAudios(httpTts: HttpTTS, sessionId: Long) {
-        val textChapter = kotlinx.coroutines.withTimeoutOrNull(30_000L) {
-            while (true) {
-                ensureSessionActive(sessionId)
-                val next = ReadBook.nextTextChapter
-                if (next != null && next.isCompleted) return@withTimeoutOrNull next
-                delay(250)
-            }
-            @Suppress("UNREACHABLE_CODE")
-            ReadBook.nextTextChapter
-        } ?: return
-        val contentList = preDownloadContents(textChapter)
-        contentList.forEach { content ->
-            currentCoroutineContext().ensureActive()
-            val fileName = md5SpeakFileName(content, textChapter)
-            val speakText = content.replace(AppPattern.notReadAloudRegex, "")
-            if (speakText.isEmpty()) {
-                createSilentSound(fileName)
-            } else if (!hasSpeakFile(fileName)) {
-                runCatching {
-                    val inputStream = getSpeakStream(httpTts, speakText, sessionId)
-                    if (inputStream != null) {
-                        createSpeakFile(fileName, inputStream)
-                    } else {
-                        createSilentSound(fileName)
-                    }
-                }
+            if (it !is CancellationException && isSessionActive(sessionId)) {
+                AppLog.put("朗读下载出错\n${it.localizedMessage}", it, true)
             }
         }
     }
@@ -664,7 +650,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                 ensureSessionActive(sessionId)
                 val httpTts = ReadAloud.httpTTS ?: throw NoStackTraceException("tts is null")
                 val downloaderChannel = Channel<Downloader>()
-                launch {
+                val worker = launch {
                     for (downloader in downloaderChannel) {
                         activeDownloader.set(downloader)
                         try {
@@ -717,31 +703,17 @@ class HttpReadAloudService : BaseReadAloudService(),
                             listOfNotNull(mediaSource, pauseMediaSource)
                         )
                     }
-                    ensureSessionActive(sessionId)
-                    preDownloadAudiosStream(httpTts, downloaderChannel, sessionId)
                 } finally {
                     downloaderChannel.close()
                 }
+                worker.join()
+                ensureSessionActive(sessionId)
+                armPagedPrefetch(httpTts, sessionId, stream = true)
             }
         }.onError {
-            AppLog.put("朗读下载出错\n${it.localizedMessage}", it, true)
-        }
-    }
-
-    private suspend fun preDownloadAudiosStream(
-        httpTts: HttpTTS,
-        downloaderChannel: Channel<Downloader>,
-        sessionId: Long
-    ) {
-        val textChapter = ReadBook.nextTextChapter ?: return
-        val contentList = preDownloadContents(textChapter)
-        contentList.forEach { content ->
-            currentCoroutineContext().ensureActive()
-            val fileName = md5SpeakFileName(content, textChapter)
-            val speakText = content.replace(AppPattern.notReadAloudRegex, "")
-            val dataSourceFactory = createDataSourceFactory(httpTts, speakText, sessionId)
-            val downloader = createDownloader(dataSourceFactory, fileName)
-            downloaderChannel.send(downloader)
+            if (it !is CancellationException && isSessionActive(sessionId)) {
+                AppLog.put("朗读下载出错\n${it.localizedMessage}", it, true)
+            }
         }
     }
 
@@ -904,8 +876,6 @@ class HttpReadAloudService : BaseReadAloudService(),
                         AppLog.put(msg, e)
                         e.printOnDebug()
                         if (downloadErrorNo > 5) {
-                            val msg1 = "TTS服务器连续5次错误，已暂停阅读。"
-                            AppLog.put(msg1, e, true)
                             throw e
                         } else {
                             // Never turn a failed synthesis into silent, skipped book content.
@@ -918,12 +888,16 @@ class HttpReadAloudService : BaseReadAloudService(),
         return null
     }
 
-    private fun md5SpeakFileName(content: String, textChapter: TextChapter? = this.textChapter): String {
-        val httpTts = ReadAloud.httpTTS
+    private fun md5SpeakFileName(
+        content: String,
+        textChapter: TextChapter? = this.textChapter,
+        httpTts: HttpTTS? = ReadAloud.httpTTS,
+        rate: Int = speechRate,
+    ): String {
         return buildHttpTtsCacheFileName(
             textChapter?.title.orEmpty(),
             httpTts?.url,
-            speechRate,
+            rate,
             httpTts?.getVariable().orEmpty(),
             httpTts?.getLoginHeader().orEmpty(),
             content,
@@ -1035,17 +1009,18 @@ class HttpReadAloudService : BaseReadAloudService(),
         val start = readAloudNumber - skipped
         val sessionId = playbackSessionId.get()
         playIndexJob = lifecycleScope.launch {
+            val updates = HttpTtsProgress(length, skipped)
             while (isSessionActive(sessionId) && nowSpeak == index && !pause) {
-                val offset = httpTtsProgressOffset(
-                    length, skipped, exoPlayer.currentPosition, exoPlayer.duration
-                )
-                val progress = start + offset
-                while (pageIndex + 1 < chapter.pageSize &&
-                    progress >= chapter.getReadLength(pageIndex + 1)) {
-                    pageIndex++
-                    ReadBook.moveToNextPage(syncReadAloudFollow = true)
+                val offset = updates.changedOffset(exoPlayer.currentPosition, exoPlayer.duration)
+                if (offset != null) {
+                    val progress = start + offset
+                    while (pageIndex + 1 < chapter.pageSize &&
+                        progress >= chapter.getReadLength(pageIndex + 1)) {
+                        pageIndex++
+                        ReadBook.moveToNextPage(syncReadAloudFollow = true)
+                    }
+                    upTtsProgress(progress)
                 }
-                upTtsProgress(progress)
                 delay(100)
             }
         }
@@ -1216,7 +1191,11 @@ class HttpReadAloudService : BaseReadAloudService(),
         }
     }
 
-    private fun startPlaybackSession(): Long = playbackSessionId.incrementAndGet()
+    private fun startPlaybackSession(): Long {
+        downloadErrorNo = 0
+        failedAudioIndex = null
+        return playbackSessionId.incrementAndGet()
+    }
 
     private fun cancelDownloadTask() {
         activeDownloader.getAndSet(null)?.cancel()
@@ -1226,7 +1205,7 @@ class HttpReadAloudService : BaseReadAloudService(),
 
     private fun invalidatePlaybackSession() {
         playbackSessionId.incrementAndGet()
-        cancelParagraphPrefetch()
+        cancelPrefetch()
     }
 
     private fun isSessionActive(sessionId: Long): Boolean {

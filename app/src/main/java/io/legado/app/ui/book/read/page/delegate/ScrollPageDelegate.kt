@@ -124,64 +124,42 @@ class ScrollPageDelegate(readView: ReadView) : PageDelegate(readView) {
     }
 
     override fun nextPageByAnim(animationSpeed: Int) {
-        if (readView.isAbortAnim) {
-            readView.isAbortAnim = false
-            return
-        }
-        if (noAnim) {
-            curPage.scroll(calcNextPageOffset())
-            return
-        }
-        readView.setStartPoint(0f, 0f, false)
-        startScroll(0, 0, 0, calcNextPageOffset(), animationSpeed)
+        scrollPage(forward = true, animationSpeed)
     }
 
     override fun prevPageByAnim(animationSpeed: Int) {
+        scrollPage(forward = false, animationSpeed)
+    }
+
+    private fun scrollPage(forward: Boolean, animationSpeed: Int) {
         if (readView.isAbortAnim) {
             readView.isAbortAnim = false
             return
         }
+        val offset = calcPageOffset(forward)
+        if (offset == 0) return
         if (noAnim) {
-            curPage.scroll(calcPrevPageOffset())
+            curPage.scroll(offset)
             return
         }
         readView.setStartPoint(0f, 0f, false)
-        startScroll(0, 0, 0, calcPrevPageOffset(), animationSpeed)
+        startScroll(0, 0, 0, offset, animationSpeed)
     }
 
     /**
      * 计算点击翻页保留一行的滚动距离
      * 图片页使用可视高度作为滚动距离
      */
-    private fun calcNextPageOffset(): Int {
+    private fun calcPageOffset(forward: Boolean): Int {
         val visibleHeight = ChapterProvider.visibleHeight
+        if (visibleHeight <= 0) return 0
         val book = ReadBook.book
         if (book == null || book.isImage) {
-            return -visibleHeight
+            return if (forward) -visibleHeight else visibleHeight
         }
-        val visiblePage = readView.getCurVisiblePage()
-        val isTextStyle = book.getImageStyle().equals(Book.imgStyleText, true)
-        if (!isTextStyle && visiblePage.hasImageOrEmpty()) {
-            return -visibleHeight
-        }
-        val lastLineTop = visiblePage.lines.last().lineTop.toInt()
-        val offset = lastLineTop - ChapterProvider.paddingTop
-        return -offset
-    }
-
-    private fun calcPrevPageOffset(): Int {
-        val visibleHeight = ChapterProvider.visibleHeight
-        val book = ReadBook.book
-        if (book == null || book.isImage) {
-            return visibleHeight
-        }
-        val visiblePage = readView.getCurVisiblePage()
-        val isTextStyle = book.getImageStyle().equals(Book.imgStyleText, true)
-        if (!isTextStyle && visiblePage.hasImageOrEmpty()) {
-            return visibleHeight
-        }
-        val firstLineBottom = visiblePage.lines.first().lineBottom.toInt()
-        val offset = visibleHeight - (firstLineBottom - ChapterProvider.paddingTop)
-        return offset
+        return curPage.visibleLineBounds().scrollOffset(
+            forward, visibleHeight, ChapterProvider.paddingTop,
+            isTextStyle = book.getImageStyle().equals(Book.imgStyleText, true)
+        )
     }
 }

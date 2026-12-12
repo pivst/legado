@@ -655,11 +655,10 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
         }
     }
 
-    fun getCurVisiblePage(): TextPage {
-        val visiblePage = TextPage()
-        var relativeOffset: Float
+    internal fun visibleLineBounds(): VisibleLineBounds {
+        val bounds = VisibleLineBounds()
         for (relativePos in 0..2) {
-            relativeOffset = relativeOffset(relativePos)
+            val relativeOffset = relativeOffset(relativePos)
             if (relativePos > 0) {
                 //滚动翻页
                 if (!callBack.isScroll) break
@@ -670,15 +669,11 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
             for (i in lines.indices) {
                 val textLine = lines[i]
                 if (textLine.isVisible(relativeOffset)) {
-                    val visibleLine = textLine.copy().apply {
-                        lineTop += relativeOffset
-                        lineBottom += relativeOffset
-                    }
-                    visiblePage.addLine(visibleLine)
+                    bounds.include(textLine.lineTop, textLine.lineBottom, relativeOffset, textLine.isImage)
                 }
             }
         }
-        return visiblePage
+        return bounds
     }
 
     fun getReadPosition(): Pair<Int, TextLine>? {

@@ -492,9 +492,7 @@ class PageView(context: Context) : FrameLayout(context) {
         return binding.contentTextView.selectText(x - imgBgPaddingStart, y - headerHeight, select)
     }
 
-    fun getCurVisiblePage(): TextPage {
-        return binding.contentTextView.getCurVisiblePage()
-    }
+    internal fun visibleLineBounds() = binding.contentTextView.visibleLineBounds()
 
     fun getReadPosition(): Pair<Int, TextLine>? {
         return binding.contentTextView.getReadPosition()

@@ -1127,10 +1127,6 @@ class ReadView(context: Context, attrs: AttributeSet) :
         return curPage.selectedText
     }
 
-    fun getCurVisiblePage(): TextPage {
-        return curPage.getCurVisiblePage()
-    }
-
     fun getReadPosition(): Pair<Int, TextLine>? {
         if (replacePreview != null) return null
         return curPage.getReadPosition()

@@ -9,6 +9,7 @@ import android.os.Parcelable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.text.style.UnderlineSpan
 import android.util.AttributeSet
@@ -78,7 +79,8 @@ class ParagraphReadView @JvmOverloads constructor(
     private val playPause = AppCompatButton(context)
     private val next = AppCompatButton(context)
     private val itemAdapter = ItemAdapter()
-    private var items: List<ParagraphItem> = emptyList()
+    private var rows = ParagraphListState(emptyList())
+    private val items get() = rows.items
     private var chapter: TextChapter? = null
     private var aloudHighlight: ParagraphAloudHighlight? = null
     private val scrollState = ParagraphScrollState()
@@ -178,7 +180,7 @@ class ParagraphReadView @JvmOverloads constructor(
         updateReadAloudHighlight(null)
         invalidatePendingScroll()
         chapter = null
-        items = emptyList()
+        rows = ParagraphListState(emptyList())
         itemAdapter.notifyDataSetChanged()
         list.isVisible = false
         message.isVisible = true
@@ -191,14 +193,15 @@ class ParagraphReadView @JvmOverloads constructor(
         updateReadAloudHighlight(null)
         invalidatePendingScroll()
         chapter = textChapter
-        items = textChapter.paragraphItems
+        rows = ParagraphListState(textChapter.paragraphItems)
         lastItemHeight = 0
         list.isVisible = items.isNotEmpty()
         message.isVisible = items.isEmpty()
         message.text = textChapter.title
+        if (items.isEmpty()) progress.text = ""
         itemAdapter.notifyDataSetChanged()
         list.post { list.invalidateItemDecorations() }
-        val exact = items.indexOfFirst { it.id == itemId }
+        val exact = rows.indexOf(itemId)
         val index = if (exact >= 0) exact else findPosition(position)
         scrollToItem(index)
         updateControls()
@@ -249,7 +252,7 @@ class ParagraphReadView @JvmOverloads constructor(
 
     fun followSpeech(itemId: String) {
         val shownChapter = chapter ?: return
-        val index = items.indexOfFirst { it.id == itemId }
+        val index = rows.indexOf(itemId)
         if (index < 0 || !isShown || !list.isVisible) return
         val request = scrollState.requestSpeechFollow()
         if (!scrollState.isProgrammatic && !list.isLayoutRequested
@@ -278,7 +281,7 @@ class ParagraphReadView @JvmOverloads constructor(
             if (list.childCount == 0 && !list.isLayoutRequested) list.requestLayout()
             return
         }
-        val index = items.indexOfFirst { it.id == itemId }
+        val index = rows.indexOf(itemId)
         if (index >= 0) followSpeechInLaidOutList(index)
     }
 
@@ -317,7 +320,7 @@ class ParagraphReadView @JvmOverloads constructor(
             || shownChapter.chapter.bookUrl != viewport.bookUrl
             || shownChapter.chapter.url != viewport.chapterUrl
         ) return false
-        val index = items.indexOfFirst { it.id == viewport.topItemId }
+        val index = rows.indexOf(viewport.topItemId)
         if (index < 0) return false
         scrollToItem(index, viewport.offsetPx)
         return true
@@ -383,8 +386,13 @@ class ParagraphReadView @JvmOverloads constructor(
     }
 
     private fun updateProgress() {
+        if (!progress.isVisible) return
+        val shownChapter = chapter ?: return
         val item = topItem ?: return
-        progress.text = chapter?.let { ParagraphPosition.readProgress(it, item) }.orEmpty()
+        val page = rows.changedProgressPage(item.progressPosition, shownChapter::getPageIndexByCharIndex)
+            ?: return
+        val value = shownChapter.getPage(page)?.readProgress ?: "0.0%"
+        if (!TextUtils.equals(progress.text, value)) progress.text = value
     }
 
     internal fun upBackground() {
@@ -509,7 +517,7 @@ class ParagraphReadView @JvmOverloads constructor(
                 applyReadAloudHighlight(holder.text, item)
             } else {
                 clearReadAloudSpans(holder.text.text)
-                val imageNumber = items.take(position + 1).count { it.isImage }
+                val imageNumber = rows.imageNumber(position)
                 holder.image.contentDescription = context.getString(R.string.paragraph_image, imageNumber)
                 holder.image.minimumHeight = 64.dpToPx()
                 holder.image.setOnClickListener { onImage?.invoke(item) }

@@ -108,7 +108,7 @@ class ReadAloudMenuUiTest {
         PreferKey.readAloudControlsDrag, PreferKey.readAloudControlsDock, PreferKey.readAloudControlsWidth,
         PreferKey.readAloudControlsX, PreferKey.readAloudControlsY,
         PreferKey.readAloudWakeLock, PreferKey.ttsTimer, PreferKey.readAloudStart,
-        PreferKey.preDownloadNum, PreferKey.cronet,
+        PreferKey.preDownloadNum, PreferKey.cronet, PreferKey.paragraphReadMode,
         PreferKey.readAloudByPage, PreferKey.readAloudMergeText, PreferKey.readAloudTargetLength,
         PreferKey.contentSelectSpeakMod,
         PreferKey.textSelectMenuConfig, PreferKey.longPressSelectParagraph,
@@ -955,6 +955,156 @@ class ReadAloudMenuUiTest {
         }
     }
 
+    @Test fun mergedHttpResumeRetriesFailedChunkWithoutSkippingText() {
+        val chunks = splitReadAloudText(ReadBook.curTextChapter!!.getNeedReadAloud(0, false, 0), 400)
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        val failedOnce = AtomicBoolean()
+        val wav = generateSilentWavBytes(1800)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                val text = session.parameters["text"]?.firstOrNull().orEmpty()
+                requests.add(text)
+                if (text == chunks[1].text && failedOnce.compareAndSet(false, true)) {
+                    // Pass the first-byte probe, then fail while copying to the temporary file.
+                    // This exercises the real failure path without waiting for HTTP retry backoff.
+                    return newFixedLengthResponse(Response.Status.OK, "audio/wav",
+                        wav.copyOf(16_384).inputStream(), wav.size.toLong())
+                        .apply { addHeader("Connection", "close") }
+                }
+                return newFixedLengthResponse(Response.Status.OK, "audio/wav", wav.inputStream(), wav.size.toLong())
+            }
+        }
+        withBufferedHttpPlayback(server) {
+            await("first block still plays after the next download fails") {
+                failedOnce.get() && BaseReadAloudService.isPlay() &&
+                    ReadAloud.readAloudChapterStart in 1 until chunks[1].start
+            }
+            await("queue drains and pauses at the failed second block") {
+                val service = readAloudService(HttpReadAloudService::class.java)
+                service?.nowSpeak == 1 && service.readAloudNumber == chunks[1].start &&
+                    BaseReadAloudService.pause && it.findViewById<View>(R.id.iv_pause_aloud).isShown
+            }
+            assertEquals(chunks.take(2).map { it.text }, synchronized(requests) { requests.toList() })
+            onView(withId(R.id.iv_pause_aloud)).perform(click())
+            await("resumed player advances inside the retried block") {
+                BaseReadAloudService.isPlay() && requests.size >= 3 &&
+                    readAloudService(HttpReadAloudService::class.java)?.nowSpeak == 1 &&
+                    ReadAloud.readAloudChapterStart in (chunks[1].start + 1) until chunks[2].start
+            }
+            await("third block follows the recovered second block") {
+                BaseReadAloudService.isPlay() && ReadAloud.readAloudChapterStart > chunks[2].start
+            }
+            assertEquals(listOf(chunks[0].text, chunks[1].text, chunks[1].text, chunks[2].text),
+                synchronized(requests) { requests.take(4) })
+        }
+    }
+
+    @Test fun failedNextChapterPrefetchDoesNotInterruptOrRetryUntilPlayback() {
+        openSpeechChapters { index ->
+            "A short chapter numbered $index for the audio prefetch test.\n".repeat(3)
+        }
+        val current = ReadBook.curTextChapter!!.getNeedReadAloud(0, false, 0)
+        val next = ReadBook.nextTextChapter!!.getNeedReadAloud(0, false, 0)
+        val requests = Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        // The first normal download retry would occur after 2 s, while chapter 1 is still playing.
+        val wav = generateSilentWavBytes(4000)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                val text = session.parameters["text"]?.firstOrNull().orEmpty()
+                val speaking = ReadAloud.readAloudChapterIndex
+                requests.add(speaking to text)
+                if (speaking == 1 && text == next) {
+                    return newFixedLengthResponse(Response.Status.OK, "text/plain", "Prefetch unavailable")
+                }
+                return newFixedLengthResponse(Response.Status.OK, "audio/wav", wav.inputStream(), wav.size.toLong())
+            }
+        }
+        withBufferedHttpPlayback(server) {
+            await("current chapter keeps playing after prefetch fails") {
+                requests.size >= 2 && BaseReadAloudService.isPlay() &&
+                    ReadAloud.readAloudChapterIndex == 1 && ReadAloud.readAloudChapterStart > current.length / 2
+            }
+            scenario!!.onActivity {
+                val service = checkNotNull(readAloudService(HttpReadAloudService::class.java))
+                assertFalse(service.paragraphMode)
+                assertEquals(listOf(current), service.contentList)
+            }
+            await("next chapter requests fresh audio and plays without user intervention") {
+                BaseReadAloudService.isPlay() && ReadAloud.readAloudChapterIndex == 2 &&
+                    ReadAloud.readAloudChapterStart > 0
+            }
+            assertEquals(listOf(1 to current, 1 to next, 2 to next), synchronized(requests) { requests.toList() })
+        }
+    }
+
+    @Test fun manualNavigationWhileDownloadingKeepsTheSpeakingChaptersPrefetchTarget() {
+        openSpeechChapters { "The complete text of chapter $it.\n" }
+        val current = ReadBook.curTextChapter!!.getNeedReadAloud(0, false, 0)
+        val next = ReadBook.nextTextChapter!!.getNeedReadAloud(0, false, 0)
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        val release = CountDownLatch(1)
+        val wav = generateSilentWavBytes(4000)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                val text = session.parameters["text"]?.firstOrNull().orEmpty()
+                requests.add(text)
+                if (text == current) release.await(15, TimeUnit.SECONDS)
+                return newFixedLengthResponse(Response.Status.OK, "audio/wav", wav.inputStream(), wav.size.toLong())
+            }
+        }
+        withBufferedHttpPlayback(server) {
+            try {
+                await("download before navigation") { requests.isNotEmpty() }
+                scenario!!.onActivity {
+                    assertTrue(ReadBook.moveToNextChapter(true))
+                    assertFalse(ReadAloud.followReadAloudPosition)
+                    assertEquals(2, ReadBook.durChapterIndex)
+                    assertEquals(1, ReadAloud.readAloudChapterIndex)
+                }
+            } finally {
+                release.countDown()
+            }
+            // The target moved from nextTextChapter to curTextChapter before the queue was ready.
+            await("the visible chapter is prefetched while the prior chapter plays") {
+                requests.size >= 2 && ReadAloud.readAloudChapterStart > 0
+            }
+            assertEquals(1, ReadAloud.readAloudChapterIndex)
+            assertEquals(listOf(current, next), synchronized(requests) { requests.toList() })
+        }
+    }
+
+    private fun withBufferedHttpPlayback(server: NanoHTTPD, verify: () -> Unit) {
+        server.start()
+        val engine = HttpTTS(name = "HTTP retry ${System.nanoTime()}",
+            url = "http://127.0.0.1:${server.listeningPort}/speech?run=${System.nanoTime()}&text={{java.encodeURI(speakText)}}")
+        appDb.httpTTSDao.insert(engine)
+        try {
+            shell("pm grant ${context.packageName} $notificationPermission")
+            shell("dumpsys deviceidle whitelist +${context.packageName}")
+            prefs.edit().putBoolean(PreferKey.cronet, false)
+                .putBoolean(PreferKey.paragraphReadMode, false)
+                .putBoolean(PreferKey.readAloudByPage, true)
+                .putBoolean(PreferKey.streamReadAloudAudio, false)
+                .putBoolean(PreferKey.readAloudMergeText, true)
+                .putString(PreferKey.readAloudTargetLength, "400")
+                .putBoolean(PreferKey.readAloudWakeLock, false)
+                .putInt(PreferKey.ttsTimer, 0).commit()
+            scenario!!.onActivity { activity ->
+                ReadBook.book!!.setTtsEngine(engine.id.toString())
+                ReadAloud.upReadAloudClass()
+                ReadAloud.play(activity, pageIndex = 0)
+            }
+            verify()
+        } finally {
+            context.stopService(Intent(context, HttpReadAloudService::class.java))
+            await("HTTP retry service stopped") { readAloudService(HttpReadAloudService::class.java) == null }
+            scenario!!.onActivity { ReadBook.book!!.setTtsEngine(""); ReadAloud.upReadAloudClass() }
+            appDb.httpTTSDao.delete(engine)
+            server.stop()
+            if (!wasBatteryExempt) shell("dumpsys deviceidle whitelist -${context.packageName}")
+        }
+    }
+
     @Test fun smartChapterPrefetchPreservesTextAndProgress() {
         val requests = Collections.synchronizedList(mutableListOf<String>())
         val wav = generateSilentWavBytes(1500)
@@ -1129,16 +1279,14 @@ class ReadAloudMenuUiTest {
     @Test fun awaitingChapterLayoutCannotRestartSpeechWhenTheReaderCatchesUp() =
         verifyCrossChapterReturn(awaitLoad = true)
 
-    private fun verifyCrossChapterReturn(awaitLoad: Boolean) {
+    private fun openSpeechChapters(body: (Int) -> String): AtomicInteger {
         scenario!!.close()
         val requests = AtomicInteger()
-        val body = (0..240).joinToString("\n") {
-            "Paragraph $it has several sentences. The current utterance must continue. 阅读进度保持不变。"
-        }
         val server = object : NanoHTTPD("127.0.0.1", 0) {
             override fun serve(session: IHTTPSession): Response {
                 requests.incrementAndGet()
-                return newFixedLengthResponse(Response.Status.OK, "text/plain", body)
+                val index = session.uri.substringAfterLast('/').toIntOrNull() ?: 1
+                return newFixedLengthResponse(Response.Status.OK, "text/plain", body(index))
                     .apply { addHeader("Cache-Control", "no-store") }
             }
         }.also { speechServer = it; it.start() }
@@ -1165,7 +1313,7 @@ class ReadAloudMenuUiTest {
         appDb.bookDao.insert(fixture)
         appDb.bookChapterDao.delByBook(fixture.bookUrl)
         appDb.bookChapterDao.insert(*chapters.toTypedArray())
-        chapters.forEach { BookHelp.saveText(fixture, it, body) }
+        chapters.forEach { BookHelp.saveText(fixture, it, body(it.index)) }
         scenario = ActivityScenario.launch(Intent(context, ReadBookActivity::class.java)
             .putExtra("bookUrl", fixture.bookUrl).putExtra("inBookshelf", true))
         await("three-chapter speech fixture") {
@@ -1173,6 +1321,16 @@ class ReadAloudMenuUiTest {
                 ReadBook.prevTextChapter?.isCompleted == true && ReadBook.nextTextChapter?.isCompleted == true &&
                 it.findViewById<ReadView>(R.id.read_view).curPage.textPage.textChapter === ReadBook.curTextChapter
         }
+        return requests
+    }
+
+    private fun verifyCrossChapterReturn(awaitLoad: Boolean) {
+        val body = (0..240).joinToString("\n") {
+            "Paragraph $it has several sentences. The current utterance must continue. 阅读进度保持不变。"
+        }
+        val requests = openSpeechChapters { body }
+        val fixture = checkNotNull(book)
+        val chapters = speechChapters
         val service = startReadAloudService(paused = false)
         for (download in listOf(false, true)) for (paused in listOf(false, true)) {
             val realtime = awaitLoad || !paused
